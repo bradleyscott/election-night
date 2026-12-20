@@ -109,6 +109,7 @@ function startFeed(): {
   port: Promise<number>;
   setStage: (stage: Stage) => void;
   force304: () => void;
+  allow200: () => void;
 } {
   let stage = STAGE_A;
   let always304 = false;
@@ -146,6 +147,9 @@ function startFeed(): {
     },
     force304: () => {
       always304 = true;
+    },
+    allow200: () => {
+      always304 = false;
     },
   };
 }
@@ -251,7 +255,17 @@ describe('conditional validator paired with its committed body', () => {
 
       // A and B, not a duplicate from the retry.
       expect(await snapshots(healthPort)).toBe(2);
-      expect((await health(healthPort)).lastError).toBeNull();
+
+      // The forced 304 also fails the unconditional election.xml read on a
+      // later poll. Let the feed answer normally, then wait for a clean cycle
+      // instead of racing that later failure against the held body's commit.
+      feedServer.allow200();
+      await waitFor(
+        async () => health(healthPort),
+        (value) => value.lastError === null
+      ).catch((err) => {
+        throw new Error(`${err.message}\n--- collector log ---\n${logs}`);
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
