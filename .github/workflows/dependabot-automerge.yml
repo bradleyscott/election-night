@@ -1,0 +1,133 @@
+name: Dependabot auto-merge
+
+# Runs after the PR-triggered check workflows finish. Dependabot PRs get a
+# read-only GITHUB_TOKEN on `pull_request`, so this workflow runs via
+# `workflow_run` (trusted default-branch workflow, write token) instead.
+# It only ever merges Dependabot's own minor/patch PRs once every check has
+# completed successfully; majors stay manual.
+on:
+  workflow_run:
+    workflows:
+      - Code checks
+      - Security Checks
+    types: [completed]
+
+permissions:
+  checks: read
+  contents: write
+  pull-requests: write
+
+# Serialise per head commit so the Code checks and Security Checks completions
+# for the same push cannot race to merge.
+concurrency:
+  group: dependabot-automerge-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    name: Auto-merge minor/patch Dependabot PRs
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.repository == 'bradleyscott/election-night'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check PR eligibility
+        id: meta
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const run = context.payload.workflow_run;
+            const skip = (reason) => core.notice(`Not auto-merging: ${reason}`);
+
+            const prs = run.pull_requests || [];
+            if (prs.length !== 1) {
+              return skip(`workflow run is not for a single PR (${prs.length})`);
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: prs[0].number,
+            });
+
+            if (pr.state !== 'open' || pr.draft) return skip('PR is not open');
+            if (pr.base.ref !== 'main') return skip(`base is ${pr.base.ref}`);
+            if (pr.user.login !== 'dependabot[bot]') return skip(`author is ${pr.user.login}`);
+            if (pr.head.repo.full_name !== `${owner}/${repo}`) {
+              return skip('head is not a branch in this repository');
+            }
+            if (pr.head.sha !== run.head_sha) return skip('run is stale for the current head');
+
+            // Every check must be finished and none may have failed. Skipped and
+            // neutral are expected (preview is skipped for Dependabot, CodeQL is
+            // neutral), but the four gating jobs must actually have succeeded.
+            const checkRuns = await github.paginate(github.rest.checks.listForRef, {
+              owner,
+              repo,
+              ref: pr.head.sha,
+              per_page: 100,
+            });
+            const allowed = new Set(['success', 'neutral', 'skipped']);
+            const pending = checkRuns.filter((c) => c.status !== 'completed');
+            if (pending.length > 0) {
+              return skip(`checks still running: ${pending.map((c) => c.name).join(', ')}`);
+            }
+            const bad = checkRuns.filter((c) => !allowed.has(c.conclusion));
+            if (bad.length > 0) {
+              return skip(`checks not green: ${bad.map((c) => `${c.name}=${c.conclusion}`).join(', ')}`);
+            }
+            const required = [
+              'Lint, typecheck & test',
+              'Dependency Audit',
+              'Semgrep Analysis',
+              'Secret Scanning',
+            ];
+            for (const name of required) {
+              const hit = checkRuns.find((c) => c.name === name && c.conclusion === 'success');
+              if (!hit) return skip(`missing successful required check: ${name}`);
+            }
+
+            // Parse every version pair in the Dependabot PR body. Single updates
+            // read "Bumps ... from x to y."; grouped updates list one
+            // "Updates `pkg` from x to y" line per dependency. Refuse anything
+            // that is not clearly minor or patch.
+            const parseVersion = (raw) => {
+              const cleaned = String(raw).trim().replace(/^v/i, '');
+              const m = cleaned.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$/);
+              if (!m) return null;
+              return [Number(m[1]), Number(m[2] || 0), Number(m[3] || 0)];
+            };
+            const pairs = [];
+            for (const line of (pr.body || '').split(/\r?\n/)) {
+              const m = line.match(/^(?:Bumps?|Updates?) .+ from (\S+) to (\S+?)\.?\s*$/);
+              if (m) pairs.push([m[1], m[2]]);
+            }
+            if (pairs.length === 0) return skip('no version changes found in PR body');
+
+            for (const [fromRaw, toRaw] of pairs) {
+              const from = parseVersion(fromRaw);
+              const to = parseVersion(toRaw);
+              if (!from || !to) return skip(`unparsable version change ${fromRaw} -> ${toRaw}`);
+              if (from[0] !== to[0]) {
+                return skip(`major update ${fromRaw} -> ${toRaw}`);
+              }
+              // Same major: minor (or patch) only. Either way it is eligible.
+            }
+
+            const update = pairs.some(([f, t]) => parseVersion(f)[1] !== parseVersion(t)[1])
+              ? 'minor'
+              : 'patch';
+            core.notice(`${update} update, checks green; enabling auto-merge for #${pr.number}`);
+            core.setOutput('eligible', 'true');
+            core.setOutput('pr_url', pr.html_url);
+            core.setOutput('head_sha', pr.head.sha);
+
+      - name: Enable auto-merge
+        if: steps.meta.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ steps.meta.outputs.pr_url }}
+          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+        run: gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
